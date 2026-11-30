@@ -1052,7 +1052,12 @@
   // is never flagged), compared case-insensitively. Like cidr-host-bits-set
   // and log-level-unknown, a dump is already normalised to numbers, so this
   // lives in the files people write by hand. The type/code form (`8/0`) is
-  // split and each half range-checked; `any` is allowed everywhere.
+  // split and each half range-checked; `any` is allowed everywhere. nft
+  // also loads an operator before the value (`!=`/`ne`, `==`/`eq`, `<`
+  // `>` `<=` `>=` and lt/gt/le/ge) and numeric ranges (`0-8`), measured
+  // with nftables 1.1.3; those used to be read as the type and called
+  // unloadable — now the value after the operator is what gets judged.
+  // iptables' old `--icmp-type ! TYPE` gets its own message.
   const ICMP4_TYPES = new Set([
     'any', 'echo-reply', 'pong', 'destination-unreachable', 'network-unreachable', 'host-unreachable',
     'protocol-unreachable', 'port-unreachable', 'fragmentation-needed', 'source-route-failed',
@@ -1100,17 +1105,42 @@
       const hits = [];
       if (isIpt) {
         const m = /(?:^|\s)--(icmpv6|icmp)-type\s+(\S+)/.exec(raw);
+        if (m && m[2] === '!') {
+          // The old intrapositioned negation. MEASURED (iptables 1.8.11,
+          // nf_tables and legacy): `--icmp-type ! echo-request` dies with
+          // "Unknown ICMP type `!'", rc 2; `! --icmp-type echo-request` loads.
+          // ip6tables-nft: "Unknown ICMPv6 type `!'", rc 2 (legacy ip6tables
+          // could not start in the measuring kernel).
+          findings.push({
+            id: 'icmp-type-unknown',
+            severity: 'error',
+            ...where,
+            title: `\`--${m[1]}-type !\` — the negation goes before the option; the rule will not load`,
+            details: `Old iptables took \`--${m[1]}-type ! TYPE\`; iptables 1.8 reads the \`!\` as the type itself and refuses it (measured, ${m[1] === 'icmpv6' ? 'ip6tables 1.8.11 nf_tables: "Unknown ICMPv6 type' : 'iptables 1.8.11 nf_tables and legacy: "Unknown ICMP type'} \`!'", rc 2), and ${RESTORE_REFUSED}. Write \`! --${m[1]}-type TYPE\`. Before you do, read what it means: a negated type matches every other ICMP message, so a DROP like that also drops fragmentation-needed (see icmp-pmtud-blocked).`
+          });
+          return;
+        }
         if (m) hits.push({ v6: m[1] === 'icmpv6', values: [m[2]], opt: `--${m[1]}-type` });
       } else {
-        const m = /(?:^|\s)(icmpv6|icmp)\s+type\s+(\{[^}]*\}|\S+)/.exec(raw);
+        // An operator may sit between `type` and the value: `!=` / `ne`
+        // (negation), `==` / `eq`, or a relational (`< 8`, `ge 13`) — all
+        // load (measured, nftables 1.1.3), and the value after them is
+        // still checked: `icmp type != echo-reqest` is refused like the bare typo.
+        const m = /(?:^|\s)(icmpv6|icmp)\s+type\s+(?:(?:==|eq|!=|ne|<=|>=|<|>|le|ge|lt|gt)\s+)?(\{[^}]*\}|\S+)/.exec(raw);
         if (m) {
-          const values = m[2].replace(/[{}]/g, ' ').split(/[\s,]+/).filter(Boolean).filter((v) => v !== '!=');
+          const values = m[2].replace(/[{}]/g, ' ').split(/[\s,]+/).filter(Boolean);
           hits.push({ v6: m[1] === 'icmpv6', values, opt: `${m[1]} type` });
         }
       }
       for (const hit of hits) {
         for (const value of hit.values) {
-          const reason = badIcmpType(value, hit.v6);
+          // nft takes a numeric range (`0-8`, measured): each end is a type,
+          // and the range must run upwards (`8-0`: "Range negative size").
+          const range = isIpt ? null : /^(\d+)-(\d+)$/.exec(value);
+          let reason;
+          if (!range) reason = badIcmpType(value, hit.v6);
+          else if (Number(range[1]) > Number(range[2])) reason = `the range ${value} runs backwards (nft: "Range negative size")`;
+          else reason = badIcmpType(range[1], hit.v6) || badIcmpType(range[2], hit.v6);
           if (!reason) continue;
           findings.push({
             id: 'icmp-type-unknown',
@@ -2394,6 +2424,13 @@
   // broadly / type 3 explicitly, or when a RELATED-state accept lets
   // conntrack pass the errors for tracked connections — ESTABLISHED
   // alone is not enough, ICMP errors about a connection are RELATED.
+  // The trap with a name of its own: "drop all ICMP but ping" written as a
+  // negation (`! --icmp-type echo-request -j DROP`, nft `icmp type !=
+  // echo-request drop`) reads like a scoped drop and is a drop of every
+  // other message, fragmentation-needed included — measured with a real
+  // 1400-byte hop: 0 of 300,000 bytes of a TCP transfer got through, and
+  // the same rule without the `!` let all of them through. Type matches
+  // are judged by what they take in (icmpMatchCovers), not by spelling.
   // Skipped for ufw (before.rules accepts dest-unreach invisibly) and
   // ip6tables (the twin's job); nftables only for ip / inet families.
   function flagIcmpPmtudBlocked(chain, table, findings, format) {
@@ -2411,6 +2448,8 @@
       if (!isIcmpv4Rule(rule) || !icmpSpecCoversPmtud(rule)) continue;
       if (rules.slice(0, i).some(isPmtudAcceptRule)) continue;
       flaggedRule = true;
+      const typeMatch = icmpTypeMatch(rule);
+      const negated = Boolean(typeMatch && typeMatch.neg);
       findings.push({
         id: 'icmp-pmtud-blocked',
         severity: 'warning',
@@ -2418,8 +2457,12 @@
         tableFamily: table.family || null,
         chain: chain.name,
         ruleIdx: i,
-        title: 'ICMP drop swallows fragmentation-needed — PMTUD black hole',
-        details: 'Blocking ping is fine; blocking all of ICMP is not. TCP relies on ICMP type 3 code 4 (fragmentation-needed) to learn the path MTU — swallow it and any smaller-MTU path (VPN, PPPoE, tunnels) black-holes: small packets pass, full-size ones vanish, connections hang. Scope the drop with `--icmp-type echo-request`, or put a `-m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT` (nft: `ct state related accept`) before it.'
+        title: negated
+          ? `\`${typeMatch.written}\` drops every other ICMP message — fragmentation-needed too: PMTUD black hole`
+          : 'ICMP drop swallows fragmentation-needed — PMTUD black hole',
+        details: negated
+          ? `The negation inverts the match: this drops every ICMP message except the one(s) it names, and destination-unreachable — type 3, whose code 4 is fragmentation-needed — is one of them. TCP needs that message to learn the path MTU, so any smaller-MTU path (VPN, PPPoE, tunnels) black-holes: small packets pass, full-size ones vanish, connections hang. Measured (iptables 1.8.11 nf_tables and legacy, nftables 1.1.3; client, router and server in three netns, the router's link to the server at MTU 1400): with \`! --icmp-type echo-request -j DROP\` (nft \`icmp type != echo-request drop\`) on the client's INPUT, 0 of 300,000 bytes of a TCP transfer reached the server and the client never learned the path MTU; with \`--icmp-type echo-request -j DROP\` all 300,000 arrived (MTU 1400 learned). Put \`-p icmp --icmp-type fragmentation-needed -j ACCEPT\` (nft: \`icmp type destination-unreachable accept\`) or the \`--ctstate RELATED,ESTABLISHED\` accept (nft: \`ct state established,related accept\`) above this rule — measured, either brings the transfer back to 300,000 of 300,000 — or drop the types you mean to drop by name instead of keeping a list of the ones that pass.`
+          : 'Blocking ping is fine; blocking all of ICMP is not. TCP relies on ICMP type 3 code 4 (fragmentation-needed) to learn the path MTU — swallow it and any smaller-MTU path (VPN, PPPoE, tunnels) black-holes: small packets pass, full-size ones vanish, connections hang. Scope the drop with `--icmp-type echo-request`, or put a `-m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT` (nft: `ct state related accept`) before it.'
       });
     }
     if (flaggedRule) return;
@@ -2492,30 +2535,100 @@
            /(^|\s)icmp\s+type\b/i.test(text);
   }
 
-  // The rule's ICMP type restriction, or null when it matches all of ICMP.
-  // iptables' type 255 is "any" (icmp-type-255-matches-any), and a negated
-  // any matches no ICMP at all: 'none'.
-  function icmpTypeSpec(rule) {
+  // IPv4 ICMP type names as [type, code], code null = every code of the
+  // type. The numbers come from the tools, not from memory: iptables-save
+  // 1.8.11 stores each iptables name (aliases included) as its number, and
+  // `nft describe icmp type` lists nft's, which name whole types only and
+  // add info-request / info-reply (15, 16; iptables refuses those two).
+  const ICMP4_TYPE_NUM = {
+    'echo-reply': [0, null], 'pong': [0, null],
+    'destination-unreachable': [3, null], 'network-unreachable': [3, 0], 'host-unreachable': [3, 1],
+    'protocol-unreachable': [3, 2], 'port-unreachable': [3, 3], 'fragmentation-needed': [3, 4],
+    'source-route-failed': [3, 5], 'network-unknown': [3, 6], 'host-unknown': [3, 7],
+    'network-prohibited': [3, 9], 'host-prohibited': [3, 10], 'tos-network-unreachable': [3, 11],
+    'tos-host-unreachable': [3, 12], 'communication-prohibited': [3, 13],
+    'host-precedence-violation': [3, 14], 'precedence-cutoff': [3, 15],
+    'source-quench': [4, null], 'redirect': [5, null], 'network-redirect': [5, 0], 'host-redirect': [5, 1],
+    'tos-network-redirect': [5, 2], 'tos-host-redirect': [5, 3],
+    'echo-request': [8, null], 'ping': [8, null],
+    'router-advertisement': [9, null], 'router-solicitation': [10, null],
+    'time-exceeded': [11, null], 'ttl-exceeded': [11, null],
+    'ttl-zero-during-transit': [11, 0], 'ttl-zero-during-reassembly': [11, 1],
+    'parameter-problem': [12, null], 'ip-header-bad': [12, 0], 'required-option-missing': [12, 1],
+    'timestamp-request': [13, null], 'timestamp-reply': [14, null],
+    'info-request': [15, null], 'info-reply': [16, null],
+    'address-mask-request': [17, null], 'address-mask-reply': [18, null]
+  };
+  // nft's relational operators on a type, word and symbol spellings alike.
+  const NFT_RELATIONAL = { '<': '<', 'lt': '<', '>': '>', 'gt': '>', '<=': '<=', 'le': '<=', '>=': '>=', 'ge': '>=' };
+
+  // How the rule matches IPv4 ICMP types, or null when it matches all of
+  // ICMP: { neg, rel, items, ipt, written }. neg = the match is inverted,
+  // so it takes in every type its items do NOT name: iptables
+  // `! --icmp-type X` (the only place the `!` loads — `--icmp-type ! X` is
+  // refused, see icmp-type-unknown) and nft `icmp type != X` / `ne X`
+  // (`==` / `eq` are the plain match). rel is an nft relational (`< 8`,
+  // `ge 13`), items the written value(s), lower-cased, an nft set split.
+  function icmpTypeMatch(rule) {
     const text = `${rule.raw || ''} ${rule.match || ''}`;
     let m = text.match(/(!\s+)?--icmp-type[\s=]+(\S+)/i);
-    if (m) {
-      if (iptIcmpTypeIsAny(m[2])) return m[1] ? 'none' : 'any';
-      return m[2].toLowerCase();
-    }
-    m = text.match(/(^|\s)icmp\s+type\s+(\{[^}]*\}|\S+)/i);
-    if (m) return m[2].toLowerCase();
-    return null;
+    if (m) return { neg: Boolean(m[1]), rel: null, items: [m[2].toLowerCase()], ipt: true, written: m[0].trim() };
+    m = text.match(/(?:^|\s)icmp\s+type\s+(?:(==|eq|!=|ne|<=|>=|<|>|le|ge|lt|gt)\s+)?(\{[^}]*\}|\S+)/i);
+    if (!m) return null;
+    const op = (m[1] || '').toLowerCase();
+    return {
+      neg: op === '!=' || op === 'ne',
+      rel: NFT_RELATIONAL[op] || null,
+      items: m[2].toLowerCase().replace(/[{}]/g, ' ').split(/[\s,]+/).filter(Boolean),
+      ipt: false,
+      written: m[0].trim()
+    };
   }
 
-  // Does the rule's type restriction include type 3 / fragmentation-needed?
-  // No restriction = the whole protocol = yes.
+  // One written type as a number (name or digits), or null.
+  function icmpTypeNumber(item) {
+    if (Object.prototype.hasOwnProperty.call(ICMP4_TYPE_NUM, item)) return ICMP4_TYPE_NUM[item][0];
+    return /^\d+$/.test(item) ? Number(item) : null;
+  }
+
+  // Does one written item take in ICMP (type, code)? A name, a number,
+  // iptables' `T/C`, or an nft range `A-B`. iptables' any / 255 is every
+  // message (icmp-type-255-matches-any). An unknown name takes in nothing:
+  // the rule does not load (icmp-type-unknown).
+  function icmpItemCovers(item, ipt, type, code) {
+    if (ipt && iptIcmpTypeIsAny(item)) return true;
+    const range = /^(\d+)-(\d+)$/.exec(item);
+    if (range) return type >= Number(range[1]) && type <= Number(range[2]);
+    const [base, writtenCode] = item.split('/');
+    const t = icmpTypeNumber(base);
+    if (t === null) return false;
+    let wantCode = Object.prototype.hasOwnProperty.call(ICMP4_TYPE_NUM, base) ? ICMP4_TYPE_NUM[base][1] : null;
+    if (writtenCode !== undefined && /^\d+$/.test(writtenCode)) wantCode = Number(writtenCode);
+    return t === type && (wantCode === null || wantCode === code);
+  }
+
+  // Does the rule's IPv4 ICMP match take in the message (type, code)? No
+  // type match = all of ICMP = yes. A negated match takes in everything
+  // its items do not — `! --icmp-type echo-request` is every message BUT
+  // the ping, fragmentation-needed included — which a spelling-based check
+  // read the other way round.
+  function icmpMatchCovers(rule, type, code) {
+    const m = icmpTypeMatch(rule);
+    if (m === null) return true;
+    let hit;
+    if (m.rel) {
+      const v = icmpTypeNumber(m.items[0]);
+      if (v === null) return false;
+      hit = m.rel === '<' ? type < v : m.rel === '>' ? type > v : m.rel === '<=' ? type <= v : type >= v;
+    } else {
+      hit = m.items.some((item) => icmpItemCovers(item, m.ipt, type, code));
+    }
+    return hit !== m.neg;
+  }
+
+  // Does the rule's ICMP match take in type 3 code 4 (fragmentation-needed)?
   function icmpSpecCoversPmtud(rule) {
-    const spec = icmpTypeSpec(rule);
-    if (spec === null) return true;
-    if (spec === 'none') return false;
-    if (/\bany\b/.test(spec)) return true;
-    if (/destination-unreachable|dest-unreach|fragmentation-needed|frag-needed/.test(spec)) return true;
-    return /(^|[{,\s])3(\/4)?([},\s]|$)/.test(spec);
+    return icmpMatchCovers(rule, 3, 4);
   }
 
   function isRelatedStateRule(rule) {
@@ -3481,7 +3594,10 @@
   // one unlimited-log teaches: `-m limit --limit 10/sec` / nft `limit
   // rate`. For IPv4 a blanket `-p icmp -j ACCEPT` counts (echo-request
   // is included); an explicit non-echo --icmp-type does not answer ping
-  // and is skipped. For IPv6 only an EXPLICIT echo-request (type 128)
+  // and is skipped — but a NEGATED non-echo type does (`! --icmp-type
+  // destination-unreachable -j ACCEPT` answered 3 of 3 pings, measured)
+  // and a negated echo-request does not (0 of 3), and an nft set answers
+  // when echo-request is in it. For IPv6 only an EXPLICIT echo-request (type 128)
   // match counts — blanket ICMPv6 accepts are required hygiene (Neighbor
   // Discovery, PMTUD; icmpv6-blocked exists to demand them) and must not
   // be punished here. Skipped for ufw, whose ICMP handling lives in
@@ -3497,13 +3613,7 @@
     // `meta l4proto icmp`, `icmp type echo-request`. The (^|\s)…(\s|$)
     // guards keep `icmpv6` / `ipv6-icmp` / `icmp6` from matching.
     if (proto !== 'icmp' && !/(^|\s)icmp(\s|$)/.test(text)) return false;
-    // iptables' any (255 included) answers ping; a negated any answers nothing.
-    const ipt = text.match(/(!\s+)?--icmp-type[\s=]+(\S+)/);
-    if (ipt && iptIcmpTypeIsAny(ipt[2])) return !ipt[1];
-    const typed = ipt || text.match(/(^|\s)icmp\s+type\s+(\S+)/);
-    if (!typed) return true; // no type match = all types, echo included
-    const type = typed[typed.length - 1];
-    return /^(echo-request|8)(\/|$)/.test(type);
+    return icmpMatchCovers(rule, 8, 0); // echo-request
   }
 
   function detectUnlimitedIcmpEcho(chain, table, findings, format) {

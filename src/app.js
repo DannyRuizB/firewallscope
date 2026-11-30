@@ -37,6 +37,7 @@
     multiporttwolists: 'samples/iptables-multiport-two-lists.txt',
     portlistsdead: 'samples/iptables-port-lists-dead.txt',
     icmp255: 'samples/iptables-icmp-255.txt',
+    icmpnotping: 'samples/iptables-icmp-not-ping.txt',
     logprefixtruncated: 'samples/iptables-log-prefix-truncated.txt',
     limitdefault: 'samples/iptables-limit-default.txt',
     cidrhostbits: 'samples/iptables-cidr-host-bits.txt',

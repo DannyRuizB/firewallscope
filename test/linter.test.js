@@ -63,6 +63,7 @@ const EXPECTED = {
   'iptables-burst-zero-dead-state.txt': ['limit-burst-invalid', 'ct-state-never-matches'],
   'iptables-port-lists-dead.txt': ['port-option-repeated', 'port-match-never-matches'],
   'iptables-icmp-255.txt': ['icmp-type-255-matches-any'],
+  'iptables-icmp-not-ping.txt': ['icmp-pmtud-blocked'],
 };
 
 for (const [name, ids] of Object.entries(EXPECTED)) {
@@ -4495,4 +4496,133 @@ test('icmp-type-255-matches-any: the sample raises it once, and its fix does not
   assert.equal(i255Hits(text).length, 1);
   const fixed = text.split('\n').filter((l) => !l.includes('--icmp-type 255/0')).join('\n');
   assert.equal(i255Hits(fixed).length, 0);
+});
+
+// --- ICMP type matches judged by what they take in (v1.63.0) ----------------
+// Measured (iptables 1.8.11 nf_tables and legacy, nftables 1.1.3; client,
+// router and server in three netns, the router's hop to the server at MTU
+// 1400, 300,000 bytes over TCP): `! --icmp-type echo-request -j DROP` (nft
+// `icmp type != echo-request drop`, `ne`, `!= 8`, `!= { … }`) on the sender
+// let 0 bytes through and the path MTU was never learned; without the `!`,
+// all 300,000 (MTU 1400). `! port-unreachable` black-holed too;
+// `! destination-unreachable`, `! fragmentation-needed` and `! 3/4` did not.
+// Behind a DROP policy, `! --icmp-type echo-request -j ACCEPT` kept PMTUD
+// working and answered 0 of 3 pings; `! destination-unreachable` ACCEPT
+// black-holed and answered 3 of 3. main read every one of them backwards.
+
+const negIpt = (policy, ...rules) => ['*filter', `:INPUT ${policy} [0:0]`, ':FORWARD DROP [0:0]', ':OUTPUT ACCEPT [0:0]', '-A INPUT -i lo -j ACCEPT', ...rules.map((r) => `-A INPUT ${r}`), 'COMMIT'].join('\n');
+const negNft = (policy, ...rules) => ['table inet filter {', '\tchain input {', `\t\ttype filter hook input priority filter; policy ${policy};`, '\t\tiifname "lo" accept', ...rules.map((r) => `\t\t${r}`), '\t}', '}'].join('\n');
+const negFindings = (text, id) => Array.from(FS.lint(FS.parse(text)).findings.filter((f) => f.id === id));
+
+test('icmp-pmtud-blocked: a negated type is every OTHER message — "all but ping" drops fragmentation-needed', () => {
+  for (const t of ['echo-request', '8', 'ping', 'port-unreachable', '3/3']) {
+    const f = negFindings(negIpt('ACCEPT', `-p icmp -m icmp ! --icmp-type ${t} -j DROP`), 'icmp-pmtud-blocked');
+    assert.equal(f.length, 1, t);
+    assert.equal(f[0].ruleIdx, 1, t);
+    assert.ok(f[0].title.startsWith(`\`! --icmp-type ${t}\` drops every other ICMP message`), f[0].title);
+    assert.match(f[0].details, /0 of 300,000 bytes/);
+  }
+  for (const r of ['icmp type != echo-request drop', 'icmp type ne echo-request drop', 'icmp type != 8 drop',
+    'icmp type != { echo-reply, echo-request } drop', 'icmp type ne { echo-request, echo-reply } drop']) {
+    const f = negFindings(negNft('accept', r), 'icmp-pmtud-blocked');
+    assert.equal(f.length, 1, r);
+    assert.equal(f[0].ruleIdx, 1, r);
+    assert.match(f[0].title, /^`icmp type (!=|ne) .*` drops every other ICMP message/, r);
+  }
+});
+
+test('icmp-pmtud-blocked: a negation that keeps fragmentation-needed out of the drop is quiet', () => {
+  for (const t of ['destination-unreachable', 'fragmentation-needed', '3/4', '3']) {
+    assert.equal(negFindings(negIpt('ACCEPT', `-p icmp -m icmp ! --icmp-type ${t} -j DROP`), 'icmp-pmtud-blocked').length, 0, t);
+  }
+  for (const r of ['icmp type != destination-unreachable drop', 'icmp type != 0-8 drop', 'icmp type != { 0-8, 13 } drop']) {
+    assert.equal(negFindings(negNft('accept', r), 'icmp-pmtud-blocked').length, 0, r);
+  }
+});
+
+test('icmp-pmtud-blocked: the measured fixes — RELATED or fragmentation-needed accepted above the negated drop', () => {
+  const drop = '-p icmp -m icmp ! --icmp-type echo-request -j DROP';
+  assert.equal(negFindings(negIpt('ACCEPT', '-m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT', drop), 'icmp-pmtud-blocked').length, 0);
+  assert.equal(negFindings(negIpt('ACCEPT', '-p icmp -m icmp --icmp-type fragmentation-needed -j ACCEPT', drop), 'icmp-pmtud-blocked').length, 0);
+  assert.equal(negFindings(negNft('accept', 'ct state established,related accept', 'icmp type != echo-request drop'), 'icmp-pmtud-blocked').length, 0);
+});
+
+test('icmp-pmtud-blocked: behind a DROP policy, a negated ACCEPT is judged by what it lets in', () => {
+  const tail = '-p tcp -m tcp --sport 5000 -j ACCEPT';
+  // every message but the ping: PMTUD works — main called it a black hole
+  assert.equal(negFindings(negIpt('DROP', '-p icmp -m icmp ! --icmp-type echo-request -j ACCEPT', tail), 'icmp-pmtud-blocked').length, 0);
+  assert.equal(negFindings(negNft('drop', 'icmp type != echo-request accept', 'tcp sport 5000 accept'), 'icmp-pmtud-blocked').length, 0);
+  // every message but destination-unreachable: the black hole — main saw nothing
+  const f = negFindings(negIpt('DROP', '-p icmp -m icmp ! --icmp-type destination-unreachable -j ACCEPT', tail), 'icmp-pmtud-blocked');
+  assert.equal(f.length, 1);
+  assert.equal(f[0].ruleIdx, null);
+  assert.equal(negFindings(negNft('drop', 'icmp type != destination-unreachable accept', 'tcp sport 5000 accept'), 'icmp-pmtud-blocked').length, 1);
+});
+
+test('icmp-pmtud-blocked: nft relationals and ranges are compared as numbers', () => {
+  for (const r of ['icmp type < 8 drop', 'icmp type lt 8 drop', 'icmp type <= 3 drop', 'icmp type 0-8 drop']) {
+    assert.equal(negFindings(negNft('accept', r), 'icmp-pmtud-blocked').length, 1, r);
+  }
+  for (const r of ['icmp type >= 13 drop', 'icmp type gt 3 drop', 'icmp type 4-18 drop', 'icmp type == echo-request drop', 'icmp type eq echo-request drop']) {
+    assert.equal(negFindings(negNft('accept', r), 'icmp-pmtud-blocked').length, 0, r);
+  }
+});
+
+test('unlimited-icmp-echo: a negated type answers ping unless the ping is the type it names', () => {
+  const echoIdx = (text) => negFindings(text, 'unlimited-icmp-echo').map((f) => f.ruleIdx);
+  // measured: 3 of 3 pings answered
+  assert.deepEqual(echoIdx(negIpt('DROP', '-p icmp -m icmp ! --icmp-type destination-unreachable -j ACCEPT')), [1]);
+  assert.deepEqual(echoIdx(negNft('drop', 'icmp type != destination-unreachable accept')), [1]);
+  // measured: 0 of 3 — main flagged it
+  assert.deepEqual(echoIdx(negIpt('DROP', '-p icmp -m icmp ! --icmp-type echo-request -j ACCEPT')), []);
+  assert.deepEqual(echoIdx(negNft('drop', 'icmp type != echo-request accept')), []);
+  // an nft set with echo-request in it answers ping (3 of 3) — main read `{` as the type
+  assert.deepEqual(echoIdx(negNft('drop', 'icmp type { echo-request, echo-reply, destination-unreachable } accept')), [1]);
+  assert.deepEqual(echoIdx(negNft('drop', 'icmp type { echo-reply, destination-unreachable } accept')), []);
+  // the alias and a relational that covers 8
+  assert.deepEqual(echoIdx(negIpt('DROP', '-p icmp -m icmp --icmp-type ping -j ACCEPT')), [1]);
+  assert.deepEqual(echoIdx(negNft('drop', 'icmp type <= 8 accept')), [1]);
+});
+
+test('icmp-type-unknown (nft): an operator before the type loads, and the type after it is still checked', () => {
+  // all measured to load (nftables 1.1.3); main called each one unloadable
+  for (const r of ['icmp type ne echo-request drop', 'icmp type == echo-request drop', 'icmp type eq echo-request drop',
+    'icmp type < 8 drop', 'icmp type lt 8 drop', 'icmp type >= 13 drop', 'icmp type ge 13 drop', 'icmp type gt 8 drop',
+    'icmp type <= 8 drop', 'icmp type > 8 drop', 'icmp type 0-8 drop', 'icmp type != 0-8 drop',
+    'icmp type != { 0-8, 13 } drop', 'icmpv6 type ne echo-request accept']) {
+    assert.equal(itHits(nftRule(r)).length, 0, r);
+  }
+  // measured: "Could not parse ICMP type expression" — main let the first one through
+  for (const r of ['icmp type != echo-reqest drop', 'icmp type ne echo-reqest drop']) {
+    const f = itHits(nftRule(r));
+    assert.equal(f.length, 1, r);
+    assert.match(f[0].title, /"echo-reqest" is not an ICMP type name/);
+  }
+  // measured: "Value 300 exceeds valid range 0-255" and "Range negative size"
+  assert.match(itHits(nftRule('icmp type 0-300 drop'))[0].title, /300 is out of range/);
+  assert.match(itHits(nftRule('icmp type 8-0 drop'))[0].title, /runs backwards/);
+});
+
+test('icmp-type-unknown (iptables): `--icmp-type ! X` is the old negation — says where the `!` goes', () => {
+  const f = itHits(iptRule('-p icmp -m icmp --icmp-type ! echo-request -j DROP'));
+  assert.equal(f.length, 1);
+  assert.match(f[0].title, /`--icmp-type !` — the negation goes before the option; the rule will not load/);
+  assert.match(f[0].details, /Unknown ICMP type `!'/);
+  assert.match(f[0].details, /! --icmp-type TYPE/);
+  // the extrapositioned form loads and is not this smell's business
+  assert.equal(itHits(iptRule('-p icmp -m icmp ! --icmp-type echo-request -j DROP')).length, 0);
+});
+
+test('icmp-pmtud-blocked: the "ping only" sample raises it on the negated line, and its fixes do not', () => {
+  const text = sample('iptables-icmp-not-ping.txt');
+  const f = negFindings(text, 'icmp-pmtud-blocked');
+  assert.equal(f.length, 1);
+  assert.equal(f[0].ruleIdx, 1);
+  // measured: without the line, or with the conntrack accept moved above it, 300,000 of 300,000
+  const withoutLine = text.split('\n').filter((l) => !l.includes('! --icmp-type echo-request')).join('\n');
+  assert.equal(negFindings(withoutLine, 'icmp-pmtud-blocked').length, 0);
+  const lines = text.split('\n');
+  const ct = lines.find((l) => l.includes('--ctstate RELATED,ESTABLISHED'));
+  const moved = lines.filter((l) => l !== ct).flatMap((l) => (l === '-A INPUT -i lo -j ACCEPT' ? [l, ct] : [l])).join('\n');
+  assert.equal(negFindings(moved, 'icmp-pmtud-blocked').length, 0);
 });

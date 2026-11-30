@@ -1,0 +1,21 @@
+# A web server's /etc/iptables/rules.v4 with an "ICMP: ping only" line
+# (measured, iptables 1.8.11, nf_tables and legacy; server, router and
+# client in three network namespaces, the router's hop to the client at
+# MTU 1400):
+#  - `! --icmp-type echo-request -j DROP` was meant as "the only ICMP we
+#    take is ping". The `!` makes it a drop of every OTHER message, and it
+#    sits above the conntrack accept, so destination-unreachable never gets
+#    that far - fragmentation-needed included. A client behind a smaller
+#    MTU (VPN, PPPoE) connects fine and its download hangs: 0 of 300,000
+#    bytes of the response arrived. With the conntrack accept moved above
+#    it, all 300,000.
+*filter
+:INPUT DROP [0:0]
+:FORWARD DROP [0:0]
+:OUTPUT ACCEPT [0:0]
+-A INPUT -i lo -j ACCEPT
+-A INPUT -p icmp -m icmp ! --icmp-type echo-request -j DROP
+-A INPUT -p icmp -m icmp --icmp-type echo-request -m limit --limit 5/second -j ACCEPT
+-A INPUT -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT
+-A INPUT -p tcp -m tcp --dport 443 -j ACCEPT
+COMMIT

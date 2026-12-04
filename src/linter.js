@@ -33,7 +33,7 @@
     }
 
     for (const table of result.tables) {
-      const isFilterTable = isFilterTableName(table.name);
+      const isFilterTable = isFilteringTable(table, result.format);
       for (const chain of table.chains) {
         if (isFilterTable && isBuiltInInputChain(chain, result.format)) {
           flagMissingInputDrop(chain, table, findings);
@@ -51,8 +51,9 @@
           flagMissingInvalidDrop(chain, table, findings, result.format);
           flagIcmpPmtudBlocked(chain, table, findings, result.format);
         }
-        scanChainRules(chain, table, findings);
-        if (isFilterTable) {
+        const admits = admitsPackets(chain, result.format);
+        if (admits) scanChainRules(chain, table, findings);
+        if (isFilterTable && admits) {
           detectOverbroadSource(chain, table, findings);
           detectBogonSourceAccept(chain, table, findings);
           detectMacBasedTrust(chain, table, findings, result.format);
@@ -66,14 +67,14 @@
         detectUnlimitedLog(chain, table, findings, result.format);
         detectLogTcpSequence(chain, table, findings, result.format);
         detectLogWithoutPrefix(chain, table, findings, result.format);
-        if (isFilterTable) {
+        if (isFilterTable && admits) {
           detectUnlimitedIcmpEcho(chain, table, findings, result.format);
         }
         detectDuplicateRules(chain, table, findings, result.format);
         detectShadowedRules(chain, table, findings, result.format);
         detectRuleAfterPolicyDrop(chain, table, findings);
         detectUnreachableAfterAcceptAll(chain, table, findings);
-        if (isFilterTable) {
+        if (isFilterTable && admits) {
           detectFallthroughAccept(result, chain, table, result.format, findings);
         }
         if (isNatPreroutingChain(table, chain, result.format)) {
@@ -257,7 +258,7 @@
 
   function findDenyPosturedInput(result, rawTable) {
     for (const table of result.tables) {
-      if (!isFilterTableName(table.name)) continue;
+      if (!isFilteringTable(table, result.format)) continue;
       if (!familiesOverlap(rawTable.family, table.family)) continue;
       for (const chain of table.chains) {
         if (!isBuiltInInputChain(chain, result.format)) continue;
@@ -1865,7 +1866,7 @@
     let filterTable = null;
     let dockerUser = null;
     for (const table of tables) {
-      if (!isFilterTableName(table.name)) continue;
+      if (!isFilteringTable(table, format)) continue;
       const du = (table.chains || []).find((c) => String(c.name) === 'DOCKER-USER');
       if (!du) continue;
       const fwd = (table.chains || []).find((c) => isBuiltInForwardChain(c, format));
@@ -1935,7 +1936,7 @@
 
     let fwd = null;
     for (const table of tables) {
-      if (!isFilterTableName(table.name)) continue;
+      if (!isFilteringTable(table, format)) continue;
       fwd = (table.chains || []).find((c) => isBuiltInForwardChain(c, format));
       if (fwd) break;
     }
@@ -1974,9 +1975,9 @@
   // freshly-forwarded (NEW) connection through.
   function isEstablishedOnlyRule(rule) {
     const raw = String(rule.raw || '');
-    const m = raw.match(/(?:--ctstate|ct\s+state)\s+([A-Za-z,]+)/i);
+    const m = raw.match(/(?:--ctstate|ct\s+state)\s+(\{[^}]*\}|[A-Za-z,]+)/i);
     if (!m) return false;
-    const states = m[1].toUpperCase();
+    const states = m[1].replace(/[{}\s]/g, '').toUpperCase();
     return /ESTABLISHED|RELATED/.test(states) && !/\bNEW\b/.test(states);
   }
 
@@ -2196,7 +2197,8 @@
         continue;
       }
 
-      if (isBuiltIn && hasNoPortRestriction(rule) && !isLoopbackRule(rule) && !isEstablishedRule(rule)) {
+      if (isBuiltIn && hasNoPortRestriction(rule) && !isLoopbackRule(rule) && !isLoopbackOutRule(rule) &&
+          !isEstablishedRule(rule) && !isDnatStatusRule(rule)) {
         findings.push({
           id: 'permissive-accept',
           severity: 'warning',
@@ -2212,23 +2214,17 @@
   }
 
   function isBuiltInInputChain(chain, format) {
-    if (format === 'nftables') {
-      return chain.builtIn && chain.hook === 'input';
-    }
+    if (format === 'nftables') return isNftFilterHook(chain, 'input');
     return chain.name === 'INPUT';
   }
 
   function isBuiltInForwardChain(chain, format) {
-    if (format === 'nftables') {
-      return chain.builtIn && chain.hook === 'forward';
-    }
+    if (format === 'nftables') return isNftFilterHook(chain, 'forward');
     return chain.name === 'FORWARD';
   }
 
   function isBuiltInOutputChain(chain, format) {
-    if (format === 'nftables') {
-      return chain.builtIn && chain.hook === 'output';
-    }
+    if (format === 'nftables') return isNftFilterHook(chain, 'output');
     return chain.name === 'OUTPUT';
   }
 
@@ -2634,7 +2630,7 @@
   function isRelatedStateRule(rule) {
     const raw = String(rule.raw || '');
     return /--(?:ctstate|state)[\s=]+[A-Z,_]*RELATED/i.test(raw) ||
-           /ct\s+state\s+[a-z,_\s]*related/i.test(raw);
+           /ct\s+state\s+\{?[a-z,_\s]*related/i.test(raw);
   }
 
   // Only the filter table (and its variants across formats) actually drops
@@ -2732,6 +2728,41 @@
     return n === 'filter';
   }
 
+  // An nftables table is named by whoever wrote it: firewalld's is `table
+  // inet firewalld`, a hand-written one is often `table inet fw`. The kernel
+  // does not read the name (measured, nftables 1.1.6: `policy drop` on the
+  // input hook answered 0 of 3 pings under `filter`, `fw` and `firewalld`
+  // alike), so neither may the linter: an nft table filters when it holds a
+  // base chain of type filter on input, forward or output. A table called
+  // `filter` keeps counting, for pastes that leave the base chains out.
+  function isFilteringTable(table, format) {
+    if (isFilterTableName(table.name)) return true;
+    if (format !== 'nftables') return false;
+    return (table.chains || []).some((c) => isNftFilterHook(c, 'input') ||
+      isNftFilterHook(c, 'forward') || isNftFilterHook(c, 'output'));
+  }
+
+  // Where an `accept` admits the packet. An nft base chain on prerouting,
+  // postrouting or ingress (firewalld's filter_PREROUTING, a raw-priority
+  // notrack chain) only ends its own hook: the packet still meets input or
+  // forward. Measured (nftables 1.1.6): prerouting `tcp dport 3306 accept`
+  // under an input `policy drop` — a connection to 3306 stayed refused.
+  // Regular chains are reached by jumps and judged as before; iptables is
+  // left as it was (its filter table has no such chains).
+  function admitsPackets(chain, format) {
+    if (format !== 'nftables' || !chain.builtIn) return true;
+    return isNftFilterHook(chain, 'input') || isNftFilterHook(chain, 'forward') ||
+      isNftFilterHook(chain, 'output');
+  }
+
+  // A base chain on `hook` whose type filters. firewalld keeps its nat
+  // chains (`type nat hook output`, …) in the same table as the filter
+  // ones; those rewrite addresses and are not the host's filtering posture.
+  function isNftFilterHook(chain, hook) {
+    return Boolean(chain.builtIn) && chain.hook === hook &&
+      (!chain.type || String(chain.type).toLowerCase() === 'filter');
+  }
+
   function isDropPolicy(p)   { return typeof p === 'string' && /^drop$/i.test(p); }
   function isRejectPolicy(p) { return typeof p === 'string' && /^reject$/i.test(p); }
 
@@ -2739,14 +2770,13 @@
     if (!Array.isArray(chain.rules) || chain.rules.length === 0) return false;
     const last = chain.rules[chain.rules.length - 1];
     if (!last) return false;
-    const a = String(last.action || '').toUpperCase();
-    if (a !== 'DROP' && a !== 'REJECT') return false;
-    // catch-all = no match at all (any traffic)
-    const t = last.tokens || {};
-    const hasAnyMatch =
-      t.source || t.destination || t.dport || t.sport || t.protocol ||
-      t.iif || t.oif || t.in_interface || t.out_interface;
-    return !hasAnyMatch;
+    // catch-all = no match at all (any traffic). This used to look at the
+    // five tokens only, so a chain with policy ACCEPT whose last line is
+    // `-m conntrack --ctstate INVALID -j DROP` (nft `ct state invalid drop`)
+    // passed for default-deny: missing-input-drop stayed silent and the
+    // deny-posture smells spoke. Measured (nftables 1.1.6): that chain let a
+    // connection to an unlisted port through.
+    return isCatchAllDeny(last);
   }
 
   function isAcceptAction(rule) {
@@ -2777,7 +2807,28 @@
   function isEstablishedRule(rule) {
     const raw = String(rule.raw || '');
     return /ctstate[\s=]+[A-Z,_]*(RELATED|ESTABLISHED)/i.test(raw) ||
-           /ct\s+state\s+[a-z,_\s]*(established|related)/i.test(raw);
+           /ct\s+state\s+\{?[a-z,_\s]*(established|related)/i.test(raw);
+  }
+
+  // `ct status dnat accept` (firewalld puts it near the top of INPUT,
+  // FORWARD and OUTPUT) or iptables' `--ctstate DNAT`: it takes in only the
+  // connections a DNAT/REDIRECT already rewrote, so the port and the source
+  // were chosen by that nat rule, not here. Measured (nftables 1.1.6, two
+  // netns over a veth, input policy drop): a redirect 8080→3306 got through
+  // on this accept while 3306 itself stayed refused; and of 6 SYN+FIN
+  // packets — 6 INVALID, 3 of them aimed at the redirected port — none
+  // carried the dnat status, so an INVALID packet cannot ride it.
+  function isDnatStatusRule(rule) {
+    const raw = String(rule.raw || '');
+    return /--ctstate\s+[A-Z,_]*\bDNAT\b/i.test(raw) ||
+           /\bct\s+status\s+\{?[a-z,_\s]*\bdnat\b/i.test(raw);
+  }
+
+  // `-o lo` / `oifname "lo"`: what the host sends to itself, OUTPUT's twin
+  // of the `-i lo` accept.
+  function isLoopbackOutRule(rule) {
+    const raw = String(rule.raw || '');
+    return /(?:^|\s)-o\s+lo\b/.test(raw) || /oifname\s+"lo"/.test(raw);
   }
 
   // ── missing-loopback-spoof-drop ────────────────────────────────────
@@ -2991,6 +3042,9 @@
     const raw = String(rule.raw || '');
     const m1 = raw.match(/-m\s+conntrack\s+--ctstate\s+([A-Z,_]+)/i) || raw.match(/--ctstate\s+([A-Z,_]+)/i);
     if (m1) return m1[1].toUpperCase().split(',').sort().join(',');
+    // The anonymous-set form firewalld writes: `ct state { established, related }`.
+    const mSet = raw.match(/\bct\s+state\s+\{([^}]*)\}/);
+    if (mSet) return mSet[1].toLowerCase().replace(/\s+/g, '').split(',').filter(Boolean).sort().join(',');
     const m2 = raw.match(/\bct\s+state\s+([A-Za-z,_\s]+?)(?:\s+(accept|drop|reject|return|jump|goto|log|counter|$)|$)/);
     if (m2) return m2[1].toLowerCase().replace(/\s+/g, '').split(',').filter(Boolean).sort().join(',');
     return '';
@@ -3035,6 +3089,50 @@
     // `-p tcp --tcp-flags X Y -j DROP` are not the same packet space.
     if (/(?:^|\s)(?:--tcp-flags|--syn|--tcp-option|--icmp-type|--icmpv6-type)(?=\s|$)/.test(raw)) return true;
     if (/\b(?:tcp\s+(?:flags|option)|icmp(?:v6)?\s+type)\b/.test(raw)) return true;
+    // Everything else the model does not read. The lists above name the
+    // matches someone thought of; a match nobody listed (firewalld's `ct
+    // status dnat`, `meta pkttype`, `-m addrtype`, a `!`) read as NO match,
+    // and a rule that takes in a sliver of the traffic was judged as taking
+    // in all of it. So the question is turned round: what is left of the
+    // rule once the parts the model reads are taken out?
+    if (rule.syntax === 'nft') return nftUnmodeledResidue(rule.match) !== '';
+    if (rule.syntax === 'iptables') return iptablesHasUnmodeledMatch(rule.match);
+    return false;
+  }
+
+  // The nft expressions the model reads: the five dimensions (positive
+  // forms — a `!=`, an `@set` or an address `{ set }` is not tokenised
+  // faithfully) and the conntrack state; plus the statements, which do
+  // something to a packet and select none. Whatever survives the cut —
+  // `ct status dnat`, `meta pkttype multicast`, `fib saddr . iif oif
+  // missing`, `ip6 daddr { … }` — is a condition the model cannot see.
+  function nftUnmodeledResidue(match) {
+    let s = ` ${String(match || '')} `;
+    const cut = (re) => { s = s.replace(re, ' '); };
+    cut(/\scounter(?:\s+packets\s+\d+\s+bytes\s+\d+)?(?=\s)/g);
+    cut(/\slog(?:\s+(?:prefix\s+"[^"]*"|level\s+\w+|group\s+\d+|snaplen\s+\d+|queue-threshold\s+\d+|flags\s+(?:all|skuid|ether|(?:tcp|ip)\s+[\w,]+)))*(?=\s)/g);
+    cut(/\smeta\s+nftrace\s+set\s+\d+(?=\s)/g);
+    cut(/\s(?:tcp|udp|sctp|dccp)\s+[ds]port\s+(?:\{[^}]*\}|[^\s!{@]\S*)(?=\s)/g);
+    cut(/\sip6?\s+[sd]addr\s+[^\s!{@]\S*(?=\s)/g);
+    cut(/\s(?:meta\s+l4proto|ip\s+protocol|ip6\s+nexthdr)\s+[^\s!{@]\S*(?=\s)/g);
+    cut(/\sct\s+state\s+(?:\{[^}]*\}|[^\s!{@]\S*)(?=\s)/g);
+    return s.trim();
+  }
+
+  // The iptables modules the model reads: the port matches of tcp/udp-like
+  // protocols, the conntrack state, and the comment (the parser drops it).
+  // Any other module (addrtype, pkttype, multiport, iprange, physdev, …),
+  // a negation `!`, a fragment match or a conntrack option other than
+  // --ctstate is a condition the tokens do not carry.
+  const MODELED_IPT_MODULES = new Set(['tcp', 'udp', 'sctp', 'dccp', 'udplite', 'state', 'conntrack', 'comment']);
+  function iptablesHasUnmodeledMatch(match) {
+    const s = ` ${String(match || '')} `;
+    if (/\s!\s/.test(s)) return true;
+    if (/\s(?:-f|--fragment)(?=\s)/.test(s)) return true;
+    if (/\s--ct(?!state\s)[a-z]+\s/.test(s)) return true;
+    for (const m of s.matchAll(/\s(?:-m|--match)\s+(\S+)/g)) {
+      if (!MODELED_IPT_MODULES.has(m[1].toLowerCase())) return true;
+    }
     return false;
   }
 
@@ -3329,6 +3427,9 @@
   function isUnconditional(rule) {
     const t = rule.tokens || {};
     if (t.source || t.destination || t.dport || t.sport || t.protocol) return false;
+    // nft names a bare protocol apart (`ip protocol icmp`, `meta l4proto
+    // udp`): main read `ip protocol icmp accept` as accept-all.
+    if (t.l4proto) return false;
     if (t.iif || t.oif || t.in_interface || t.out_interface) return false;
     if (ctState(rule)) return false;
     if (hasUnmodeledMatch(rule)) return false;
@@ -3447,7 +3548,7 @@
     if (!hasDenyPosture) return;
     const rules = chain.rules || [];
     const firstRideableAccept = rules.findIndex(r =>
-      isAcceptAction(r) && !isLoopbackRule(r) && !isEstablishedRule(r));
+      isAcceptAction(r) && !isLoopbackRule(r) && !isEstablishedRule(r) && !isDnatStatusRule(r));
     if (firstRideableAccept === -1) return;
     const invalidIdx = rules.findIndex(isInvalidDropRule);
     if (invalidIdx !== -1 && invalidIdx < firstRideableAccept) return;
@@ -3473,7 +3574,7 @@
     if (a !== 'DROP' && a !== 'REJECT') return false;
     const raw = String(rule.raw || '');
     return /ctstate[\s=]+[A-Z,_]*INVALID/i.test(raw) ||
-           /ct\s+state\s+[a-z,_\s]*invalid/.test(raw);
+           /ct\s+state\s+\{?[a-z,_\s]*invalid/.test(raw);
   }
 
   // ── unlimited-log ──────────────────────────────────────────────────

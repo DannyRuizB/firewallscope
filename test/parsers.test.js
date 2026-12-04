@@ -81,3 +81,14 @@ test('parse honours an explicit format override', () => {
   assert.equal(r.error, null);
   assert.ok(r.tables.length > 0);
 });
+
+test('nft parser: `ct state { a, b }` gives the same state list as `ct state a,b`; rules say their syntax', () => {
+  const r = FS.parse(['table inet fw {', '  chain input {', '    type filter hook input priority filter; policy drop;',
+    '    ct state { established, related } accept', '    ct state established,related accept', '  }', '}'].join('\n'));
+  const [a, b] = r.tables[0].chains[0].rules;
+  assert.equal(a.tokens.ctstate, 'established,related');
+  assert.equal(b.tokens.ctstate, 'established,related');
+  assert.equal(a.syntax, 'nft');
+  const ipt = FS.parse('*filter\n:INPUT DROP [0:0]\n-A INPUT -p tcp --dport 22 -j ACCEPT\nCOMMIT\n');
+  assert.equal(ipt.tables[0].chains[0].rules[0].syntax, 'iptables');
+});

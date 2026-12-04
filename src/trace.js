@@ -29,7 +29,7 @@
       return report;
     }
 
-    const filterTable = result.tables.find(t => isFilterTableName(t.name));
+    const filterTable = result.tables.find(t => isFilteringTable(t, result.format));
     if (!filterTable) {
       report.error = 'No filter table found — nothing to trace against.';
       return report;
@@ -221,11 +221,23 @@
     if (!name) return true;
     return String(name).toLowerCase() === 'filter';
   }
+  // nft table names are free text (`table inet firewalld`, `table inet fw`):
+  // the filter table is the one with a filter-type base chain on input,
+  // forward or output. Same rule as the linter's.
+  function isFilteringTable(table, format) {
+    if (isFilterTableName(table.name)) return true;
+    if (format !== 'nftables') return false;
+    return (table.chains || []).some((c) => ['input', 'forward', 'output'].some((h) => isNftHookOfType(c, h, 'filter')));
+  }
+  function isNftHookOfType(chain, hook, type) {
+    return Boolean(chain.builtIn) && chain.hook === hook &&
+      (!chain.type || String(chain.type).toLowerCase() === type);
+  }
   // direction is one of 'input' / 'output' / 'forward'. For nftables the
   // hook attribute on the chain is matched directly; for iptables / ip6tables
   // / ufw the chain is named INPUT / OUTPUT / FORWARD in upper-case.
   function isBuiltInDirectionChain(chain, direction, format) {
-    if (format === 'nftables') return chain.builtIn && chain.hook === direction;
+    if (format === 'nftables') return isNftHookOfType(chain, direction, 'filter');
     return chain.name === direction.toUpperCase();
   }
   function normalizeProto(p) {
@@ -249,6 +261,42 @@
     // explicitly in matchesPacket; removed from this list as of v0.8.0.
     if (/-m\s+(?:limit|recent|hashlimit|connlimit|owner|mark|mac|string|hexstring|set|policy|conntrack(?!\s+--ctstate))/.test(raw)) return true;
     if (/\b(?:limit\s+rate|meter\s)/.test(raw)) return true;
+    // Anything else the simulator does not read (firewalld's `ct status
+    // dnat`, `meta pkttype`, `-m addrtype`, a `!`) used to be ignored, and
+    // the rule matched every probe. What is left once the modeled parts
+    // are cut out decides — the linter asks the same question.
+    if (rule.syntax === 'nft') return nftUnmodeledResidue(rule.match) !== '';
+    if (rule.syntax === 'iptables') return iptablesHasUnmodeledMatch(rule.match);
+    return false;
+  }
+
+  // The nft expressions matchesPacket reads (the five dimensions in their
+  // positive forms, a literal interface, the conntrack state) and the
+  // statements, which select nothing. Mirrors the linter's helper, plus
+  // interfaces, which the simulator models.
+  function nftUnmodeledResidue(match) {
+    let s = ` ${String(match || '')} `;
+    const cut = (re) => { s = s.replace(re, ' '); };
+    cut(/\scounter(?:\s+packets\s+\d+\s+bytes\s+\d+)?(?=\s)/g);
+    cut(/\slog(?:\s+(?:prefix\s+"[^"]*"|level\s+\w+|group\s+\d+|snaplen\s+\d+|queue-threshold\s+\d+|flags\s+(?:all|skuid|ether|(?:tcp|ip)\s+[\w,]+)))*(?=\s)/g);
+    cut(/\smeta\s+nftrace\s+set\s+\d+(?=\s)/g);
+    cut(/\s(?:tcp|udp|sctp|dccp)\s+[ds]port\s+(?:\{[^}]*\}|[^\s!{@]\S*)(?=\s)/g);
+    cut(/\sip6?\s+[sd]addr\s+[^\s!{@]\S*(?=\s)/g);
+    cut(/\s(?:meta\s+l4proto|ip\s+protocol|ip6\s+nexthdr)\s+[^\s!{@]\S*(?=\s)/g);
+    cut(/\sct\s+state\s+(?:\{[^}]*\}|[^\s!{@]\S*)(?=\s)/g);
+    cut(/\s(?:iifname|oifname)\s+(?:"[^"*]+"|[\w@.-]+)(?=\s)/g);
+    cut(/\s(?:iif|oif)\s+[\w@.-]+(?=\s)/g);
+    return s.trim();
+  }
+  const MODELED_IPT_MODULES = new Set(['tcp', 'udp', 'sctp', 'dccp', 'udplite', 'state', 'conntrack', 'comment']);
+  function iptablesHasUnmodeledMatch(match) {
+    const s = ` ${String(match || '')} `;
+    if (/\s!\s/.test(s)) return true;
+    if (/\s(?:-f|--fragment)(?=\s)/.test(s)) return true;
+    if (/\s--ct(?!state\s)[a-z]+\s/.test(s)) return true;
+    for (const m of s.matchAll(/\s(?:-m|--match)\s+(\S+)/g)) {
+      if (!MODELED_IPT_MODULES.has(m[1].toLowerCase())) return true;
+    }
     return false;
   }
 
@@ -276,6 +324,8 @@
     const raw = String(rule.raw || '');
     const m1 = raw.match(/-m\s+conntrack\s+--ctstate\s+([A-Z,_]+)/i) || raw.match(/--ctstate\s+([A-Z,_]+)/i);
     if (m1) return m1[1].toUpperCase().split(',').sort().join(',');
+    const mSet = raw.match(/\bct\s+state\s+\{([^}]*)\}/); // `ct state { established, related }`
+    if (mSet) return mSet[1].replace(/\s+/g, '').split(',').filter(Boolean).sort().join(',').toUpperCase();
     const m2 = raw.match(/\bct\s+state\s+([A-Za-z,_\s]+?)(?:\s+(accept|drop|reject|return|jump|goto|log|counter|$)|$)/);
     if (m2) return m2[1].toLowerCase().replace(/\s+/g, '').split(',').filter(Boolean).sort().join(',').toUpperCase();
     return '';
@@ -406,22 +456,24 @@
     if (!result || !Array.isArray(result.tables)) return null;
     if (result.format === 'nftables') {
       // nft: any table that contains a chain of type "nat" hooked anywhere.
+      // Only `type nat` counts: firewalld puts a `type filter hook
+      // prerouting` (mangle) chain first in the same table as its nat ones.
       return result.tables.find(t =>
-        (t.chains || []).some(c => c.builtIn && (c.hook === 'prerouting' || c.hook === 'postrouting' || c.hook === 'output'))
+        (t.chains || []).some(c => ['prerouting', 'postrouting', 'output'].some((h) => isNftHookOfType(c, h, 'nat')))
       ) || null;
     }
     return result.tables.find(t => String(t.name || '').toLowerCase() === 'nat') || null;
   }
   function isPreroutingChain(chain, format) {
-    if (format === 'nftables') return chain.builtIn && chain.hook === 'prerouting';
+    if (format === 'nftables') return isNftHookOfType(chain, 'prerouting', 'nat');
     return String(chain.name || '').toUpperCase() === 'PREROUTING';
   }
   function isPostroutingChain(chain, format) {
-    if (format === 'nftables') return chain.builtIn && chain.hook === 'postrouting';
+    if (format === 'nftables') return isNftHookOfType(chain, 'postrouting', 'nat');
     return String(chain.name || '').toUpperCase() === 'POSTROUTING';
   }
   function isNatOutputChain(chain, format) {
-    if (format === 'nftables') return chain.builtIn && chain.hook === 'output';
+    if (format === 'nftables') return isNftHookOfType(chain, 'output', 'nat');
     return String(chain.name || '').toUpperCase() === 'OUTPUT';
   }
 

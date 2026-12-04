@@ -4626,3 +4626,164 @@ test('icmp-pmtud-blocked: the "ping only" sample raises it on the negated line, 
   const moved = lines.filter((l) => l !== ct).flatMap((l) => (l === '-A INPUT -i lo -j ACCEPT' ? [l, ct] : [l])).join('\n');
   assert.equal(negFindings(moved, 'icmp-pmtud-blocked').length, 0);
 });
+
+// ── v1.64: a match the linter does not model is still a match ─────────────
+// firewalld's own ruleset (table `inet firewalld`, `ct state { established,
+// related }`, `ct status dnat`, nat and mangle chains in the same table) was
+// read as "accept everything" with the rest of each chain dead, and an nft
+// table named anything but `filter` was not judged at all. Measured on the
+// default zone public (firewalld 2.4.1, nftables 1.1.6): ssh (22) connected
+// and 3306 was refused by the reject main called unreachable.
+
+const where = (findings) => Array.from(findings, (f) => `${f.id}@${f.chain}${f.ruleIdx != null ? `#${f.ruleIdx}` : ''}`).sort();
+const lintText = (text) => [...FS.lint(FS.parse(text)).findings]; // copied out of the vm realm for deepEqual
+const deadIds = new Set(['unreachable-after-accept-all', 'rule-after-policy-drop', 'shadowed-rule']);
+const deadAt = (text, idx) => lintText(text).filter((f) => deadIds.has(f.id) && f.ruleIdx === idx);
+
+test('firewalld sample: only what is true of it — no accept-all, no dead rules', () => {
+  assert.deepEqual(where(lintText(sample('nft-firewalld.txt'))), [
+    'admin-port-no-rate-limit@filter_IN_public_allow#0',
+    'admin-port-no-rate-limit@filter_IN_public_allow#3',
+    'drop-without-log@filter_FORWARD',
+    'drop-without-log@filter_INPUT',
+    'exposed-admin-port@filter_IN_public_allow#0',
+    'exposed-admin-port@filter_IN_public_allow#3',
+    'missing-loopback-spoof-drop@filter_INPUT',
+    'unrestricted-egress@filter_OUTPUT',
+  ]);
+});
+
+const nftNamed = (name) => [
+  `table inet ${name} {`,
+  '  chain input {',
+  '    type filter hook input priority filter; policy accept;',
+  '    tcp dport 22 accept',
+  '    tcp dport 3306 accept',
+  '    icmp type != echo-request drop',
+  '  }',
+  '  chain forward {',
+  '    type filter hook forward priority filter; policy accept;',
+  '  }',
+  '}',
+].join('\n');
+
+test('nft: the table name is free text — filter, fw and firewalld lint the same', () => {
+  // measured: `policy drop` on the input hook answered 0 of 3 pings under each name
+  const base = where(lintText(nftNamed('filter')));
+  assert.ok(base.includes('missing-input-drop@input'));
+  for (const name of ['fw', 'firewalld', 'my_table']) assert.deepEqual(where(lintText(nftNamed(name))), base, name);
+});
+
+test('nft: a nat chain in the filter table is not the filtering posture (firewalld nat_OUTPUT)', () => {
+  const text = [
+    'table inet fw {',
+    '  chain input {',
+    '    type filter hook input priority filter; policy drop;',
+    '    iifname "lo" accept',
+    '  }',
+    '  chain nat_OUTPUT {',
+    '    type nat hook output priority dstnat; policy accept;',
+    '  }',
+    '  chain filter_OUTPUT {',
+    '    type filter hook output priority filter; policy accept;',
+    '  }',
+    '}',
+  ].join('\n');
+  const egress = lintText(text).filter((f) => f.id === 'unrestricted-egress');
+  assert.deepEqual(egress.map((f) => f.chain), ['filter_OUTPUT']);
+});
+
+const nftInput = (...rules) => ['table inet filter {', '  chain input {', '    type filter hook input priority filter; policy drop;',
+  ...rules.map((r) => `    ${r}`), '  }', '}'].join('\n');
+
+test('nft: a condition the model does not read is still a condition — the rules below it live', () => {
+  for (const r of ['ct state { established, related } accept', 'ct status dnat accept', 'meta pkttype multicast accept',
+    'ip protocol icmp accept', 'meta l4proto { icmp, ipv6-icmp } accept', 'fib daddr type broadcast drop',
+    'ip saddr != 10.0.0.0/8 drop', 'ip6 daddr { ::/96, 2002::/24 } reject with icmpv6 addr-unreachable',
+    'ip saddr @blocklist drop', 'tcp dport != 22 drop']) {
+    assert.deepEqual(deadAt(nftInput(r, 'tcp dport 443 accept'), 1), [], r);
+  }
+  // what really has no condition still kills what follows
+  for (const r of ['accept', 'counter accept', 'drop', 'counter packets 5 bytes 300 drop', 'log prefix "in: " drop']) {
+    assert.ok(deadAt(nftInput(r, 'tcp dport 443 accept'), 1).length > 0, r);
+  }
+});
+
+const iptInput = (...rules) => ['*filter', ':INPUT DROP [0:0]', ':FORWARD DROP [0:0]', ':OUTPUT ACCEPT [0:0]',
+  ...rules, 'COMMIT', ''].join('\n');
+
+test('iptables: an unmodeled module, a `!` or a fragment match is still a condition', () => {
+  const ssh = '-A INPUT -s 10.1.0.0/16 -p tcp -m tcp --dport 22 -j ACCEPT';
+  for (const r of ['-A INPUT -p tcp -m multiport --dports 80,443 -j ACCEPT', '-A INPUT -m pkttype --pkt-type multicast -j ACCEPT',
+    '-A INPUT ! -s 10.0.0.0/8 -j DROP', '-A INPUT -m addrtype --dst-type BROADCAST -j DROP',
+    '-A INPUT -m iprange --src-range 10.1.0.1-10.1.0.9 -j DROP', '-A INPUT -f -j DROP',
+    '-A INPUT -m conntrack --ctstatus ASSURED -j ACCEPT']) {
+    assert.deepEqual(deadAt(iptInput(r, ssh), 1), [], r);
+  }
+  assert.ok(deadAt(iptInput('-A INPUT -j ACCEPT', ssh), 1).length > 0);
+  assert.ok(deadAt(iptInput('-A INPUT -p tcp -j DROP', ssh), 1).length > 0);
+});
+
+test('a policy-ACCEPT chain ending in an INVALID drop is not default-deny', () => {
+  // measured (nftables 1.1.6): that chain let a connection to an unlisted port through
+  const ipt = ['*filter', ':INPUT ACCEPT [0:0]', ':FORWARD DROP [0:0]', ':OUTPUT ACCEPT [0:0]', '-A INPUT -i lo -j ACCEPT',
+    '-A INPUT -p tcp -m tcp --dport 443 -j ACCEPT', '-A INPUT -m conntrack --ctstate INVALID -j DROP', 'COMMIT', ''].join('\n');
+  const nft = ['table inet filter {', '  chain input {', '    type filter hook input priority filter; policy accept;',
+    '    iifname "lo" accept', '    tcp dport 443 accept', '    ct state invalid drop', '  }', '}'].join('\n');
+  for (const text of [ipt, nft]) {
+    const ids = lintText(text).map((f) => f.id);
+    assert.ok(ids.includes('missing-input-drop'), text);
+    assert.ok(!ids.includes('missing-established-accept'), 'no deny posture, so nothing to say about ESTABLISHED');
+  }
+});
+
+test('ct status dnat / --ctstate DNAT: not permissive, and an INVALID packet cannot ride it', () => {
+  // measured: a redirect 8080→3306 got through on `ct status dnat accept`, 3306 itself did not;
+  // 6 SYN+FIN, all INVALID, none carried the dnat status
+  const nft = nftInput('iifname "lo" accept', 'ct status dnat accept', 'ct state invalid drop', 'tcp dport 443 accept');
+  const ipt = iptInput('-A INPUT -i lo -j ACCEPT', '-A INPUT -m conntrack --ctstate DNAT -j ACCEPT',
+    '-A INPUT -m conntrack --ctstate INVALID -j DROP', '-A INPUT -p tcp -m tcp --dport 443 -j ACCEPT');
+  for (const text of [nft, ipt]) {
+    const ids = lintText(text).map((f) => f.id);
+    assert.ok(!ids.includes('permissive-accept'), text);
+    assert.ok(!ids.includes('missing-invalid-drop'), text);
+  }
+  // a port accept above the INVALID drop is still rideable
+  const ids = lintText(nftInput('iifname "lo" accept', 'tcp dport 80 accept', 'ct state invalid drop')).map((f) => f.id);
+  assert.ok(ids.includes('missing-invalid-drop'));
+});
+
+test('OUTPUT: the loopback accept (`-o lo` / `oifname "lo"`) is not permissive-accept', () => {
+  const ipt = (r) => ['*filter', ':INPUT DROP [0:0]', ':FORWARD DROP [0:0]', ':OUTPUT DROP [0:0]', r, 'COMMIT', ''].join('\n');
+  assert.equal(lintText(ipt('-A OUTPUT -o lo -j ACCEPT')).filter((f) => f.id === 'permissive-accept').length, 0);
+  const nft = ['table inet filter {', '  chain output {', '    type filter hook output priority filter; policy drop;',
+    '    oifname "lo" accept', '  }', '}'].join('\n');
+  assert.equal(lintText(nft).filter((f) => f.id === 'permissive-accept').length, 0);
+  assert.equal(lintText(ipt('-A OUTPUT -o eth0 -j ACCEPT')).filter((f) => f.id === 'permissive-accept').length, 1);
+});
+
+test('nft: an accept in a prerouting filter chain admits nothing — not judged as an admission', () => {
+  // measured: prerouting `tcp dport 3306 accept` under an input `policy drop` — 3306 stayed refused
+  const text = [
+    'table inet fw {',
+    '  chain filter_PREROUTING {',
+    '    type filter hook prerouting priority filter + 10; policy accept;',
+    '    icmpv6 type { nd-router-advert, nd-neighbor-solicit } accept',
+    '    tcp dport 3306 accept',
+    '  }',
+    '  chain filter_INPUT {',
+    '    type filter hook input priority filter; policy drop;',
+    '    iifname "lo" accept',
+    '    ct state { established, related } accept',
+    '  }',
+    '}',
+  ].join('\n');
+  const pre = lintText(text).filter((f) => f.chain === 'filter_PREROUTING');
+  assert.deepEqual(pre.map((f) => f.id), []);
+});
+
+test('the `ct state { … }` set form is read wherever a state is', () => {
+  const ids = lintText(nftInput('iifname "lo" accept', 'ct state { invalid } drop', 'ct state { established, related } accept',
+    'tcp dport 80 accept')).map((f) => f.id);
+  for (const id of ['missing-established-accept', 'missing-invalid-drop', 'icmp-pmtud-blocked']) assert.ok(!ids.includes(id), id);
+});

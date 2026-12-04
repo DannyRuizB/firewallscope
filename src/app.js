@@ -14,6 +14,7 @@
     noicmpv6:  'samples/ip6tables-no-icmpv6.txt',
     nopmtud:   'samples/iptables-no-pmtud.txt',
     nftv4only: 'samples/nft-v4only.txt',
+    nftfirewalld: 'samples/nft-firewalld.txt',
     dnatdead:  'samples/iptables-dnat-dead.txt',
     ufwdecorative: 'samples/ufw-default-allow.txt',
     reflector: 'samples/iptables-reflector.txt',

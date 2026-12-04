@@ -140,6 +140,10 @@
       isJumpToChain: action !== null && !RESERVED_TARGETS.has(action),
       comment,
       raw,
+      // Which grammar `match` is written in: the linter reads what is left
+      // of it after the modeled matches to tell "no condition" from "a
+      // condition it does not model".
+      syntax: 'iptables',
       tokens: extractTokens(matchPart)
     };
   }

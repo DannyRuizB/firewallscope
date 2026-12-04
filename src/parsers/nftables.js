@@ -154,6 +154,7 @@
       isJumpToChain,
       comment,
       raw,
+      syntax: 'nft', // see the iptables parser
       tokens: extractNftTokens(cleaned)
     };
   }
@@ -172,8 +173,11 @@
     if (iifname) t.iface_in = iifname[1];
     const oifname = match.match(/oifname\s+"?([^"\s]+)"?/);
     if (oifname) t.iface_out = oifname[1];
-    const ctstate = match.match(/ct\s+state\s+([\w,]+)/);
-    if (ctstate) t.ctstate = ctstate[1];
+    // `ct state established,related` or the anonymous-set form
+    // `ct state { established, related }` — the one firewalld writes and
+    // `nft list ruleset` prints back as such. Both become one comma list.
+    const ctstate = match.match(/ct\s+state\s+(\{[^}]*\}|[\w,]+)/);
+    if (ctstate) t.ctstate = ctstate[1].replace(/[{}\s]/g, '');
     // The transport protocol when it is named WITHOUT a port match:
     // `ip protocol udp`, `ip6 nexthdr udp`, `meta l4proto udp`, or an
     // `icmp type` / `icmpv6 type` match (which pins the protocol to icmp).
